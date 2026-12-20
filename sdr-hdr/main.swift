@@ -25,9 +25,12 @@ import UniformTypeIdentifiers
 //
 //   embed-curve <edited-hdr-image> <output-image> [--from <original>] [--stops <n>]
 //       Attaches an HAGC tag to the ICC profile of an HDR image whose profile
-//       uses a PQ, HLG, or linear transfer function. With --from, the curve is
-//       copied from the original; otherwise a reference-white tone mapping is
-//       built from --stops or the measured headroom.
+//       uses a PQ, HLG, or linear transfer function. Profiles that lack a CICP
+//       tag but are clearly Rec. 2100 PQ/HLG are relabeled with the system's
+//       equivalent first. With --from, the curve is copied from the original
+//       when it has one; iPhone gain-map photos do not, so their measured
+//       headroom seeds a reference-white tone mapping instead. Without --from,
+//       the baseline comes from --stops or the input's measured headroom.
 
 typealias GainCurve = ColorSyncProfile.HeadroomAdaptiveGainCurve
 
@@ -505,6 +508,87 @@ func existingCurveMetadata(at url: URL) throws -> Data? {
     return try profile(for: image).headroomAdaptiveGainCurveMetadata
 }
 
+/// Re-encodes an image as 16-bit ITU-R BT.2100 PQ while preserving its
+/// appearance: whatever the input profile calls SDR white lands on PQ's
+/// 203-nit reference white, which is where the system PQ color space expects it.
+func reencodedAsPQ(_ image: CGImage) throws -> CGImage {
+    let width = image.width, height = image.height
+    guard let linearSpace = CGColorSpace(name: CGColorSpace.extendedLinearITUR_2020),
+          let pqSpace = CGColorSpace(name: CGColorSpace.itur_2100_PQ) else {
+        throw ToolError(description: "BT.2020 color spaces are unavailable")
+    }
+    let floatInfo = CGImageAlphaInfo.noneSkipLast.rawValue
+        | CGBitmapInfo.floatComponents.rawValue
+        | CGBitmapInfo.byteOrder32Little.rawValue
+    guard let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 32,
+                                  bytesPerRow: 0, space: linearSpace, bitmapInfo: floatInfo),
+          let buffer = context.data else {
+        throw ToolError(description: "Cannot create a linear float bitmap")
+    }
+    // Core Graphics decodes through the input's own ICC profile here, so 1.0
+    // in the buffer is that profile's idea of SDR white.
+    context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+    let floats = buffer.assumingMemoryBound(to: Float.self)
+    let stride = context.bytesPerRow / MemoryLayout<Float>.size
+
+    // SMPTE ST 2084 (PQ) inverse EOTF.
+    let m1: Float = 2610.0 / 16384, m2: Float = 2523.0 / 4096 * 128
+    let c1: Float = 3424.0 / 4096, c2: Float = 2413.0 / 4096 * 32, c3: Float = 2392.0 / 4096 * 32
+    let referenceWhite: Float = 203
+    func encode(_ linear: Float) -> UInt16 {
+        let y = max(linear, 0) * referenceWhite / 10000
+        let ym = powf(y, m1)
+        let signal = powf((c1 + c2 * ym) / (1 + c3 * ym), m2)
+        return UInt16(min(signal, 1) * 65535 + 0.5)
+    }
+
+    var pixels = [UInt16](repeating: 0, count: width * height * 4)
+    for y in 0..<height {
+        for x in 0..<width {
+            let source = floats + y * stride + x * 4
+            let offset = (y * width + x) * 4
+            pixels[offset] = encode(source[0])
+            pixels[offset + 1] = encode(source[1])
+            pixels[offset + 2] = encode(source[2])
+            pixels[offset + 3] = UInt16.max
+        }
+    }
+    let data = pixels.withUnsafeBufferPointer { Data(buffer: $0) }
+    let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder16Little.rawValue)
+    guard let provider = CGDataProvider(data: data as CFData),
+          let result = CGImage(width: width, height: height, bitsPerComponent: 16, bitsPerPixel: 64,
+                               bytesPerRow: width * 8, space: pqSpace, bitmapInfo: bitmapInfo,
+                               provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent) else {
+        throw ToolError(description: "Could not build the PQ image")
+    }
+    return result
+}
+
+/// ColorSync only attaches a curve to profiles whose CICP tag says PQ, HLG, or
+/// linear. Some exporters (including Apple's own "Rec.2100 PQ" display profile)
+/// write LUT-based profiles without that tag. Those profiles also disagree with
+/// the system PQ space about where SDR white sits, so a plain relabel would
+/// halve the brightness. When the description shows the file is meant to be
+/// HDR, re-encode it into the system PQ space instead.
+func imageWithCICPProfile(_ image: CGImage, current: ColorSyncProfile) throws -> (image: CGImage, profile: ColorSyncProfile) {
+    if ColorSyncProfileContainsTag(current, "cicp" as CFString) {
+        return (image, current)
+    }
+    let description = (ColorSyncProfileCopyDescriptionString(current)?.takeRetainedValue() as String?) ?? "untitled"
+    let looksHDR = description.localizedCaseInsensitiveContains("PQ")
+        || description.contains("2084")
+        || description.localizedCaseInsensitiveContains("HLG")
+    guard looksHDR else {
+        throw ToolError(description: """
+        The input profile '\(description)' has no CICP tag, so ColorSync cannot tell whether it is \
+        PQ, HLG, or linear. Re-export with a Rec. 2100 PQ or HLG profile.
+        """)
+    }
+    print("note: profile '\(description)' has no CICP tag; re-encoding as 16-bit ITU-R BT.2100 PQ with SDR white at 203 nits (appearance preserved)")
+    let reencoded = try reencodedAsPQ(image)
+    return (reencoded, try profile(for: reencoded))
+}
+
 /// Builds the system's default reference-white tone mapping for a baseline headroom.
 func referenceWhiteCurve(stops: Float) throws -> GainCurve {
     let toneMapping = try GainCurve.ColorVolumeTransform.ToneMapping(
@@ -532,20 +616,25 @@ func carriedProperties(from source: CGImageSource) -> [CFString: Any] {
 }
 
 func embedCurve(_ arguments: Arguments) throws {
-    let (editedSource, edited) = try loadHDRImage(at: arguments.inputURL)
-    let editedProfile = try profile(for: edited)
+    let (editedSource, loaded) = try loadHDRImage(at: arguments.inputURL)
+    let (edited, editedProfile) = try imageWithCICPProfile(loaded, current: try profile(for: loaded))
 
     if ColorSyncProfileContainsHeadroomAdaptiveGainCurve(editedProfile) {
         print("Input already carries an adaptive gain curve; replacing it.")
     }
 
     let taggedProfile: ColorSyncProfile?
-    if let originalURL = arguments.originalURL {
-        guard let metadata = try existingCurveMetadata(at: originalURL) else {
-            throw ToolError(description: "No adaptive gain curve could be derived from \(originalURL.path)")
-        }
+    if let originalURL = arguments.originalURL, let metadata = try existingCurveMetadata(at: originalURL) {
         print("Copying \(metadata.count)-byte curve from \(originalURL.lastPathComponent)")
         taggedProfile = editedProfile.adding(headroomAdaptiveGainCurveMetadata: metadata)
+    } else if let originalURL = arguments.originalURL {
+        // iPhone gain-map photos carry no curve to copy, so derive the baseline
+        // headroom from the original's decoded HDR content instead.
+        let (_, originalHDR) = try loadHDRImage(at: originalURL)
+        let stops = arguments.stops ?? log2(max(originalHDR.calculatedContentHeadroom, 1))
+        print(String(format: "%@ has no adaptive gain curve to copy; embedding reference-white tone mapping with %.2f stops, its measured headroom",
+                     originalURL.lastPathComponent, stops))
+        taggedProfile = editedProfile.adding(headroomAdaptiveGainCurve: try referenceWhiteCurve(stops: stops))
     } else {
         // Content headroom is linear; the curve wants stops (log2).
         let measured = log2(max(edited.calculatedContentHeadroom, 1))

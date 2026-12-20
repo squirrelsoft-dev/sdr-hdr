@@ -6,6 +6,7 @@ import UniformTypeIdentifiers
 // Renders README previews.
 //   render sim <image> <out.jpg> [width]      HDR decode, exposed 1 stop down, soft-clipped
 //   render sdr <image> <out.jpg> [width]      plain SDR decode (no exposure change)
+//   render tonemap <image> <out.jpg> [width]  ImageIO's SDR rendition (DecodeToSDR), normal exposure
 //   render gainmap <heic> <out.jpg> [width]   ISO/Apple gain map as grayscale
 //   render pair <left> <right> <out.jpg>      side-by-side composite with a thin gutter
 
@@ -61,6 +62,15 @@ case "sim", "sdr":
     let exposure: Float = mode == "sim" ? 0.5 : 1.0
     writeJPEG(tonemapped(img, width: width, exposure: exposure, softClip: mode == "sim"), to: args[2])
     print("wrote \(args[2]) (peak \(img.calculatedContentHeadroom))")
+
+case "tonemap":
+    // ImageIO's own SDR rendition of the file, at normal exposure. This is
+    // where a Headroom Adaptive Gain Curve shows: it steers the tone mapping.
+    let src = source(args[1])
+    let width = args.count > 3 ? Int(args[3])! : 900
+    let img = CGImageSourceCreateImageAtIndex(src, 0, [kCGImageSourceDecodeRequest: kCGImageSourceDecodeToSDR] as CFDictionary)!
+    writeJPEG(tonemapped(img, width: width, exposure: 1.0, softClip: false), to: args[2])
+    print("wrote \(args[2])")
 
 case "gainmap":
     let src = source(args[1])
