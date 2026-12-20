@@ -13,8 +13,15 @@ import UniformTypeIdentifiers
 //       Builds an iPhone-style gain-map HEIC: the edited SDR image becomes the
 //       base layer, and the gain map plus EXIF/Maker metadata are copied from
 //       the original. Apple apps treat the result exactly like the original,
-//       including deriving the Headroom Adaptive Gain Curve (HAGC) when they
-//       decode it to HDR. Requires that the edit kept the same framing.
+//       applying the same gain-map tone mapping when they decode it to HDR.
+//       Requires that the edit kept the same framing.
+//
+//   synthesize-gainmap <sdr-image> <output.heic> [--stops <n>] [--knee <0-1>] [--blur <px>]
+//       Invents HDR for an SDR image that has no original to borrow from. A
+//       gain map is derived from the image's own luminance: pixels below the
+//       knee are left alone, and brighter pixels are lifted smoothly up to
+//       --stops above SDR white. Clipped highlights cannot be recovered, only
+//       brightened, so this is an effect rather than a restoration.
 //
 //   embed-curve <edited-hdr-image> <output-image> [--from <original>] [--stops <n>]
 //       Attaches an HAGC tag to the ICC profile of an HDR image whose profile
@@ -31,6 +38,7 @@ struct ToolError: Error, CustomStringConvertible {
 let usage = """
 usage:
   sdr-hdr rebuild-gainmap <edited-sdr-image> <output.heic> --from <original-iphone-photo>
+  sdr-hdr synthesize-gainmap <sdr-image> <output.heic> [--stops <n>] [--knee <0-1>] [--blur <px>]
   sdr-hdr embed-curve <edited-hdr-image> <output-image> [--from <original-iphone-photo>] [--stops <n>]
 """
 
@@ -42,12 +50,26 @@ struct Arguments {
     var outputURL: URL
     var originalURL: URL?
     var stops: Float?
+    var knee: Float?
+    var blur: Int?
 
     init(_ args: [String]) throws {
         var positional: [String] = []
         var originalPath: String?
         var stops: Float?
+        var knee: Float?
+        var blur: Int?
         var index = 0
+
+        /// Consumes the value following a flag and parses it.
+        func value<T: LosslessStringConvertible>(for flag: String, as type: T.Type) throws -> T {
+            index += 1
+            guard index < args.count, let parsed = T(args[index]) else {
+                throw ToolError(description: "\(flag) needs a \(type == Int.self ? "whole number" : "number")")
+            }
+            return parsed
+        }
+
         while index < args.count {
             let arg = args[index]
             switch arg {
@@ -56,11 +78,11 @@ struct Arguments {
                 guard index < args.count else { throw ToolError(description: "--from needs a path") }
                 originalPath = args[index]
             case "--stops":
-                index += 1
-                guard index < args.count, let value = Float(args[index]) else {
-                    throw ToolError(description: "--stops needs a number")
-                }
-                stops = value
+                stops = try value(for: arg, as: Float.self)
+            case "--knee":
+                knee = try value(for: arg, as: Float.self)
+            case "--blur":
+                blur = try value(for: arg, as: Int.self)
             default:
                 positional.append(arg)
             }
@@ -72,6 +94,8 @@ struct Arguments {
         outputURL = URL(fileURLWithPath: positional[2])
         originalURL = originalPath.map { URL(fileURLWithPath: $0) }
         self.stops = stops
+        self.knee = knee
+        self.blur = blur
     }
 }
 
@@ -122,12 +146,23 @@ func outputType(for url: URL) throws -> UTType {
 
 /// Rotates an 8-bit single-channel buffer so a gain map stored for an image
 /// with EXIF `orientation` lines up with pixels that already have that
-/// orientation applied.
+/// orientation applied. The result is always tightly packed (one byte per
+/// pixel, no row padding), so callers can describe it with BytesPerRow == Width.
 func rotateGainMap(_ data: Data, width: Int, height: Int, bytesPerRow: Int,
                    orientation: CGImagePropertyOrientation) throws -> (data: Data, width: Int, height: Int) {
     switch orientation {
     case .up:
-        return (data, width, height)
+        // No rotation, but the source rows may be padded (e.g. 2856 px stored
+        // at 3200 bytes/row). Strip the padding so the stride matches the width.
+        guard bytesPerRow != width else { return (data, width, height) }
+        var packed = [UInt8](repeating: 0, count: width * height)
+        data.withUnsafeBytes { (src: UnsafeRawBufferPointer) in
+            for y in 0..<height {
+                let row = src[(y * bytesPerRow)..<(y * bytesPerRow + width)]
+                packed.replaceSubrange((y * width)..<((y + 1) * width), with: row)
+            }
+        }
+        return (Data(packed), width, height)
     case .right, .left, .down:
         break
     default:
@@ -173,6 +208,11 @@ func gainMapInfo(from source: CGImageSource, type: CFString,
         throw ToolError(description: String(format: "Unsupported gain map pixel format 0x%08X", format))
     }
     let rotated = try rotateGainMap(data, width: width, height: height, bytesPerRow: bytesPerRow, orientation: orientation)
+    // The description below declares a tight stride; make sure the buffer agrees,
+    // otherwise ImageIO reads the rows at the wrong offsets and the map is garbage.
+    guard rotated.data.count == rotated.width * rotated.height else {
+        throw ToolError(description: "Internal error: gain map buffer is \(rotated.data.count) bytes but \(rotated.width)x\(rotated.height) was expected")
+    }
     description["Width" as CFString] = rotated.width
     description["Height" as CFString] = rotated.height
     description["BytesPerRow" as CFString] = rotated.width
@@ -267,13 +307,193 @@ func rebuildGainMap(_ arguments: Arguments) throws {
         throw ToolError(description: "Failed to write \(arguments.outputURL.path)")
     }
 
-    // Verify: decoding to HDR should now yield headroom and a derived curve.
+    // Verify: decoding to HDR should pick up the gain map. The declared headroom
+    // comes straight from the copied metadata, so also report the headroom
+    // measured from the decoded pixels next to the original's. A large gap
+    // means the gain map is not lining up with the base (or the edit changed
+    // the brightness substantially).
+    //
+    // Note: gain-map HEICs do not carry an HAGC tag; the decoded profile uses
+    // Apple's 'hdgm' tag instead, so ColorSyncProfileContainsHeadroomAdaptiveGainCurve
+    // is false even for untouched iPhone photos and is not a useful check here.
     let (_, hdr) = try loadHDRImage(at: arguments.outputURL)
-    let hasCurve = ColorSyncProfileContainsHeadroomAdaptiveGainCurve(try profile(for: hdr))
-    print(String(format: "Wrote %@: HDR headroom %.2f, adaptive gain curve derived: %@",
-                 arguments.outputURL.path, hdr.contentHeadroom, hasCurve ? "yes" : "no"))
-    guard hasCurve else {
-        throw ToolError(description: "The output decoded without an adaptive gain curve")
+    let (_, originalHDR) = try loadHDRImage(at: originalURL)
+    let measured = hdr.calculatedContentHeadroom
+    let expected = originalHDR.calculatedContentHeadroom
+    print(String(format: "Wrote %@: HDR headroom %.2f declared, %.2f measured (original measures %.2f)",
+                 arguments.outputURL.path, hdr.contentHeadroom, measured, expected))
+    guard hdr.contentHeadroom > 1 else {
+        throw ToolError(description: "The output decoded as SDR; the gain map was not picked up")
+    }
+    if abs(measured - expected) > 0.25 * expected {
+        print("warning: measured headroom differs from the original by more than 25%; check that the HDR rendering looks right")
+    }
+}
+
+// MARK: - synthesize-gainmap
+
+/// Renders the image into a linear Display P3 float bitmap at the given size
+/// and returns one relative-luminance value per pixel, top row first.
+func linearLuminance(of image: CGImage, width: Int, height: Int) throws -> [Float] {
+    guard let space = CGColorSpace(name: CGColorSpace.linearDisplayP3) else {
+        throw ToolError(description: "Linear Display P3 is unavailable")
+    }
+    let bitmapInfo = CGImageAlphaInfo.noneSkipLast.rawValue
+        | CGBitmapInfo.floatComponents.rawValue
+        | CGBitmapInfo.byteOrder32Little.rawValue
+    guard let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 32,
+                                  bytesPerRow: 0, space: space, bitmapInfo: bitmapInfo),
+          let buffer = context.data else {
+        throw ToolError(description: "Cannot create a linear float bitmap")
+    }
+    context.interpolationQuality = .high
+    context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+
+    let floats = buffer.assumingMemoryBound(to: Float.self)
+    let stride = context.bytesPerRow / MemoryLayout<Float>.size
+    var luminance = [Float](repeating: 0, count: width * height)
+    for y in 0..<height {
+        for x in 0..<width {
+            let pixel = floats + y * stride + x * 4
+            // Luminance coefficients for the Display P3 primaries.
+            luminance[y * width + x] = 0.2290 * pixel[0] + 0.6917 * pixel[1] + 0.0793 * pixel[2]
+        }
+    }
+    return luminance
+}
+
+/// Separable box blur with clamped edges, run twice to approximate a Gaussian.
+/// Softens the gain map so 8-bit quantization noise near the knee does not
+/// turn into HDR speckle.
+func boxBlur(_ values: inout [Float], width: Int, height: Int, radius: Int) {
+    guard radius > 0 else { return }
+    var prefix = [Float](repeating: 0, count: max(width, height) + 1)
+    for _ in 0..<2 {
+        for y in 0..<height {
+            for x in 0..<width { prefix[x + 1] = prefix[x] + values[y * width + x] }
+            for x in 0..<width {
+                let lo = max(0, x - radius), hi = min(width - 1, x + radius)
+                values[y * width + x] = (prefix[hi + 1] - prefix[lo]) / Float(hi - lo + 1)
+            }
+        }
+        for x in 0..<width {
+            for y in 0..<height { prefix[y + 1] = prefix[y] + values[y * width + x] }
+            for y in 0..<height {
+                let lo = max(0, y - radius), hi = min(height - 1, y + radius)
+                values[y * width + x] = (prefix[hi + 1] - prefix[lo]) / Float(hi - lo + 1)
+            }
+        }
+    }
+}
+
+/// Builds the ISO 21496-1 style gain map metadata that Apple's decoder reads
+/// from the HDRToneMap XMP namespace. The map is encoded with Gamma 1 and a
+/// range of 0...`stops`, so a pixel value v means a gain of 2^(v/255 * stops).
+func gainMapMetadata(stops: Float) throws -> CGImageMetadata {
+    let maxText = String(format: "%.6f", stops)
+    let xmp = """
+    <x:xmpmeta xmlns:x="adobe:ns:meta/" x:xmptk="XMP Core 6.0.0">
+       <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+          <rdf:Description rdf:about=""
+                xmlns:HDRToneMap="http://ns.apple.com/HDRToneMap/1.0/">
+             <HDRToneMap:Version>1</HDRToneMap:Version>
+             <HDRToneMap:BaseHeadroom>0.000000</HDRToneMap:BaseHeadroom>
+             <HDRToneMap:AlternateHeadroom>\(maxText)</HDRToneMap:AlternateHeadroom>
+             <HDRToneMap:ChannelMetadata>
+                <rdf:Seq>
+                   <rdf:li rdf:parseType="Resource">
+                      <HDRToneMap:GainMapMin>0.000000</HDRToneMap:GainMapMin>
+                      <HDRToneMap:GainMapMax>\(maxText)</HDRToneMap:GainMapMax>
+                      <HDRToneMap:Gamma>1.000000</HDRToneMap:Gamma>
+                      <HDRToneMap:BaseOffset>0.000010</HDRToneMap:BaseOffset>
+                      <HDRToneMap:AlternateOffset>0.000010</HDRToneMap:AlternateOffset>
+                   </rdf:li>
+                </rdf:Seq>
+             </HDRToneMap:ChannelMetadata>
+             <HDRToneMap:BaseColorIsWorkingColor>True</HDRToneMap:BaseColorIsWorkingColor>
+          </rdf:Description>
+       </rdf:RDF>
+    </x:xmpmeta>
+    """
+    guard let data = xmp.data(using: .utf8),
+          let metadata = CGImageMetadataCreateFromXMPData(data as CFData) else {
+        throw ToolError(description: "Could not build gain map metadata")
+    }
+    return metadata
+}
+
+func synthesizeGainMap(_ arguments: Arguments) throws {
+    guard arguments.outputURL.pathExtension.lowercased() == "heic" else {
+        throw ToolError(description: "synthesize-gainmap writes HEIC; use a .heic output path")
+    }
+    let stops = arguments.stops ?? 2
+    let knee = arguments.knee ?? 0.5
+    let blurRadius = arguments.blur ?? 4
+    guard stops > 0 else { throw ToolError(description: "--stops must be greater than 0") }
+    guard knee >= 0, knee < 1 else { throw ToolError(description: "--knee must be between 0 and 1 (exclusive)") }
+    guard blurRadius >= 0 else { throw ToolError(description: "--blur must be 0 or more") }
+
+    let source = try openSource(arguments.inputURL)
+    guard let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+        throw ToolError(description: "Cannot decode \(arguments.inputURL.path)")
+    }
+    if CGImageSourceCopyAuxiliaryDataInfoAtIndex(source, 0, kCGImageAuxiliaryDataTypeISOGainMap) != nil
+        || CGImageSourceCopyAuxiliaryDataInfoAtIndex(source, 0, kCGImageAuxiliaryDataTypeHDRGainMap) != nil {
+        print("note: the input already has a gain map; it will be replaced with a synthesized one")
+    }
+
+    // Base layer: 8-bit, no alpha, in the input's own color space. The gain
+    // map is computed from, and stored against, these unrotated pixels, so any
+    // EXIF orientation carried over below applies to both equally.
+    let base = try convertBase(image, like: image)
+
+    // Half-resolution map, like iPhone photos. Everything below the knee keeps
+    // a gain of 1; above it, a smoothstep ramps up to the full `stops`.
+    let mapWidth = max(1, base.width / 2)
+    let mapHeight = max(1, base.height / 2)
+    var fraction = try linearLuminance(of: base, width: mapWidth, height: mapHeight)
+    for i in fraction.indices {
+        let t = min(max((fraction[i] - knee) / (1 - knee), 0), 1)
+        fraction[i] = t * t * (3 - 2 * t)
+    }
+    boxBlur(&fraction, width: mapWidth, height: mapHeight, radius: blurRadius)
+    var pixels = [UInt8](repeating: 0, count: mapWidth * mapHeight)
+    for i in pixels.indices {
+        pixels[i] = UInt8((min(max(fraction[i], 0), 1) * 255).rounded())
+    }
+
+    let description: [CFString: Any] = [
+        "Width" as CFString: mapWidth,
+        "Height" as CFString: mapHeight,
+        "BytesPerRow" as CFString: mapWidth,
+        "PixelFormat" as CFString: UInt32(0x4C303038), // 'L008'
+    ]
+    let info: [CFString: Any] = [
+        kCGImageAuxiliaryDataInfoData: Data(pixels),
+        kCGImageAuxiliaryDataInfoDataDescription: description,
+        kCGImageAuxiliaryDataInfoMetadata: try gainMapMetadata(stops: stops),
+    ]
+
+    var props = carriedProperties(from: source)
+    props[kCGImageDestinationLossyCompressionQuality] = 0.95
+
+    guard let destination = CGImageDestinationCreateWithURL(
+        arguments.outputURL as CFURL, UTType.heic.identifier as CFString, 1, nil) else {
+        throw ToolError(description: "Cannot create \(arguments.outputURL.path)")
+    }
+    CGImageDestinationAddImage(destination, base, props as CFDictionary)
+    CGImageDestinationAddAuxiliaryDataInfo(destination, kCGImageAuxiliaryDataTypeISOGainMap, info as CFDictionary)
+    guard CGImageDestinationFinalize(destination) else {
+        throw ToolError(description: "Failed to write \(arguments.outputURL.path)")
+    }
+
+    let (_, hdr) = try loadHDRImage(at: arguments.outputURL)
+    print(String(format: "Synthesized %dx%d gain map: up to %.2f stops (%.1fx) above a luminance knee of %.2f, blur radius %d",
+                 mapWidth, mapHeight, stops, pow(2, stops), knee, blurRadius))
+    print(String(format: "Wrote %@: HDR headroom %.2f declared, %.2f measured",
+                 arguments.outputURL.path, hdr.contentHeadroom, hdr.calculatedContentHeadroom))
+    guard hdr.contentHeadroom > 1 else {
+        throw ToolError(description: "The output decoded as SDR; the gain map was not picked up")
     }
 }
 
@@ -293,9 +513,9 @@ func referenceWhiteCurve(stops: Float) throws -> GainCurve {
     return try GainCurve(colorVolumeTransform: GainCurve.ColorVolumeTransform(adaptiveToneMapping: toneMapping))
 }
 
-/// Copies the descriptive metadata blocks from the edited file so EXIF and
+/// Copies the descriptive metadata blocks from the input file so EXIF and
 /// similar information survive the rewrite.
-func carriedProperties(from source: CGImageSource) -> CFDictionary? {
+func carriedProperties(from source: CGImageSource) -> [CFString: Any] {
     let all = properties(of: source)
     let keys: [CFString] = [
         kCGImagePropertyOrientation,
@@ -308,7 +528,7 @@ func carriedProperties(from source: CGImageSource) -> CFDictionary? {
     for key in keys {
         if let value = all[key] { kept[key] = value }
     }
-    return kept as CFDictionary
+    return kept
 }
 
 func embedCurve(_ arguments: Arguments) throws {
@@ -338,7 +558,8 @@ func embedCurve(_ arguments: Arguments) throws {
         throw ToolError(description: """
         Could not attach the curve. The edited image's profile must use a PQ, HLG, or linear \
         transfer function. Export it from your editor as 16-bit HDR (for example HEIC or PNG \
-        in Rec. 2100 PQ/HLG), not as an SDR image. For an SDR edit, use rebuild-gainmap instead.
+        in Rec. 2100 PQ/HLG), not as an SDR image. For an SDR edit, use rebuild-gainmap (with the \
+        original photo) or synthesize-gainmap (without one) instead.
         """)
     }
 
@@ -352,7 +573,7 @@ func embedCurve(_ arguments: Arguments) throws {
         arguments.outputURL as CFURL, type.identifier as CFString, 1, nil) else {
         throw ToolError(description: "Cannot create \(arguments.outputURL.path)")
     }
-    CGImageDestinationAddImage(destination, tagged, carriedProperties(from: editedSource))
+    CGImageDestinationAddImage(destination, tagged, carriedProperties(from: editedSource) as CFDictionary)
     guard CGImageDestinationFinalize(destination) else {
         throw ToolError(description: "Failed to write \(arguments.outputURL.path)")
     }
@@ -370,6 +591,7 @@ func run() throws {
     let arguments = try Arguments(Array(CommandLine.arguments.dropFirst()))
     switch arguments.command {
     case "rebuild-gainmap": try rebuildGainMap(arguments)
+    case "synthesize-gainmap": try synthesizeGainMap(arguments)
     case "embed-curve": try embedCurve(arguments)
     default: throw ToolError(description: "Unknown command '\(arguments.command)'\n\(usage)")
     }
