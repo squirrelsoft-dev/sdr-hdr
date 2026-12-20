@@ -7,6 +7,34 @@ brighter each region may go. Most editors drop the gain map on export, so the ed
 flat SDR. `sdr-hdr` can restore the original gain map onto your edit, or invent one when there is
 no original to borrow from.
 
+## Install
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/squirrelsoft-dev/sdr-hdr/main/install.sh | sh
+```
+
+This downloads the notarized universal binary from the latest GitHub release, checks that it is
+signed by SquirrelSoft, and installs it to `/usr/local/bin` (or `~/.local/bin` if that is not
+writable). Requires macOS 27 or later. Files fetched with curl carry no quarantine flag, so you
+will not see the "Apple could not verify" dialog that a browser download of a command-line tool
+can trigger.
+
+Options are passed as environment variables:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/squirrelsoft-dev/sdr-hdr/main/install.sh | VERSION=v0.2.0 INSTALL_DIR=~/bin sh
+```
+
+To uninstall, delete the binary:
+
+```sh
+rm /usr/local/bin/sdr-hdr
+```
+
+If you prefer to download the zip from the [releases page](https://github.com/squirrelsoft-dev/sdr-hdr/releases)
+instead, the binary is notarized, but as a bare executable it cannot carry a stapled ticket, so the
+first launch needs an internet connection for Gatekeeper to confirm it.
+
 ## Commands
 
 ```
