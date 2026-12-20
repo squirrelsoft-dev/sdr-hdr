@@ -19,7 +19,7 @@ sdr-hdr embed-curve        <edited-hdr-image> <output-image> [--from <original>]
 |---|---|---|
 | `rebuild-gainmap` | You still have the original iPhone photo and the edit kept the same framing. | Copies the real gain map and metadata from the original onto your edited SDR pixels. Genuine HDR. |
 | `synthesize-gainmap` | There is no original, or the framing changed. | Derives a gain map from the image's own luminance. An effect, not a restoration: clipped highlights only get brighter, not recovered. |
-| `embed-curve` | You already have a true HDR export (PQ, HLG, or linear) and want Apple's adaptive tone mapping metadata on it. | Attaches a Headroom Adaptive Gain Curve to the ICC profile. Refuses SDR input by design. |
+| `embed-curve` | You already have a true HDR export (PQ, HLG, or linear) and want Apple's adaptive tone mapping metadata on it. | Attaches a Headroom Adaptive Gain Curve to the ICC profile. The HDR pixels are untouched; what changes is how the system tone maps them. Refuses SDR input by design. |
 
 ## About the preview images below
 
@@ -159,13 +159,78 @@ sdr-hdr synthesize-gainmap IMG_5330.png synth-strong.heic --stops 3 --knee 0.3 -
 ## embed-curve
 
 ```sh
-sdr-hdr embed-curve edited-hdr.heic output.heic --stops 2
+sdr-hdr embed-curve <edited-hdr-image> <output-image> [--from <original>] [--stops <n>]
 ```
 
-This command works on images that are already HDR. It adds a Headroom Adaptive Gain Curve tag to
-the ICC profile so Apple displays with less headroom than the content can tone map it gracefully.
-There is no visual example here because the difference only appears on displays with limited
-headroom. If you pass an SDR image it will tell you to use one of the gain map commands instead.
+This command works on images that are already HDR, such as a 16-bit PQ or HLG export. It adds a
+Headroom Adaptive Gain Curve (HAGC) tag to the ICC profile. The curve tells Apple's rendering
+pipeline how to tone map the content on displays with less headroom than the image needs, and it
+also steers the SDR rendition the system derives from the file. The pixel data is not changed.
+
+| Option | Default | Effect |
+|---|---|---|
+| `--stops <n>` | measured headroom of the input | Baseline headroom the curve is built for, in stops above SDR white. |
+| `--from <original>` | none | Copies the curve out of the original if it has one. iPhone gain-map photos do not carry one, so their measured headroom is used as the baseline instead. |
+
+The input used below, `IMG_5330-pq16.png`, is the iPhone original decoded to HDR and written as a
+16-bit PNG in ITU-R BT.2100 PQ (see `examples/make-pq-png.swift`). It measures 6.4x headroom.
+Decoded to HDR and shown one stop down, like the gain map examples above:
+
+![16-bit PQ input](examples/pq16-input.jpg)
+
+### Before and after
+
+Because the HDR pixels do not change, these pairs show ImageIO's **SDR rendition** of each file at
+normal exposure. Left is the input without a curve, right is the output with one. The curve pulls
+the sky and the bright field back from clipping and keeps a little more contrast in the highlights.
+The effect is deliberately gentle.
+
+| Example | Command | Curve baseline |
+|---|---|---|
+| Default | `embed-curve IMG_5330-pq16.png out.heic` | 2.67 stops, measured from the input |
+| `--stops 2` | `embed-curve IMG_5330-pq16.png out.heic --stops 2` | 2.00 stops |
+| `--from` | `embed-curve IMG_5330-pq16.png out.heic --from IMG_5330.HEIC` | 2.59 stops, measured from the original |
+| 8-bit editor export | `embed-curve IMG_5330-pq.png out.heic --stops 2` | 2.00 stops, after re-encoding (see below) |
+
+```sh
+sdr-hdr embed-curve IMG_5330-pq16.png embed-curve.heic
+```
+
+![embed-curve default, SDR renditions](examples/embed-curve-compare.jpg)
+
+```sh
+sdr-hdr embed-curve IMG_5330-pq16.png embed-curve-stops-2.heic --stops 2
+```
+
+![embed-curve stops 2, SDR renditions](examples/embed-curve-stops-2-compare.jpg)
+
+```sh
+sdr-hdr embed-curve IMG_5330-pq16.png embed-curve-from.heic --from IMG_5330.HEIC
+```
+
+![embed-curve from original, SDR renditions](examples/embed-curve-from-compare.jpg)
+
+### Exports whose PQ profile has no CICP tag
+
+Some editors export "Rec.2100 PQ" with a LUT-based ICC profile that lacks a CICP tag. ColorSync
+needs that tag to know the transfer function, so it refuses to attach a curve. Those profiles also
+place SDR white at a different PQ level than the system's BT.2100 PQ space, so simply relabeling
+the pixels would halve their brightness. `embed-curve` detects this case, decodes the image through
+its own profile, and re-encodes it as 16-bit BT.2100 PQ with SDR white at 203 nits. Appearance is
+preserved and the curve attaches normally. The command prints a note when it does this.
+
+`IMG_5330-pq.png` is such an export, 8-bit, made from the SDR edit rather than the HDR original, so
+it has no real highlights. The pair below shows the system's SDR rendition before and after:
+
+```sh
+sdr-hdr embed-curve IMG_5330-pq.png embed-curve-8bit.heic --stops 2
+```
+
+![embed-curve on an 8-bit export without CICP, SDR renditions](examples/embed-curve-8bit-compare.jpg)
+
+For real HDR results, export from your editor as 16-bit in Rec. 2100 PQ or HLG from the HDR
+original, not from an SDR version. If you only have SDR, use `rebuild-gainmap` or
+`synthesize-gainmap` instead.
 
 ## Building
 
@@ -176,11 +241,40 @@ xcodebuild -project sdr-hdr.xcodeproj -scheme sdr-hdr -configuration Release \
   -destination 'generic/platform=macOS' SYMROOT="$PWD/dist" build
 ```
 
-The binary lands in `dist/Release/sdr-hdr`. For distribution outside your own Mac, sign with a
-Developer ID Application certificate, enable the hardened runtime, and notarize the result.
+The binary lands in `dist/Release/sdr-hdr`.
+
+### Building for distribution
+
+Copies that other people download must be signed with a Developer ID Application certificate,
+built with the hardened runtime, carry a secure timestamp, and be notarized. Plain `build` actions
+also inject the `get-task-allow` debugging entitlement, which notarization rejects, so turn that
+off:
+
+```sh
+xcodebuild -project sdr-hdr.xcodeproj -scheme sdr-hdr -configuration Release \
+  -destination 'generic/platform=macOS' ONLY_ACTIVE_ARCH=NO ARCHS='arm64 x86_64' \
+  CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY='Developer ID Application' \
+  ENABLE_HARDENED_RUNTIME=YES CODE_SIGN_INJECT_BASE_ENTITLEMENTS=NO \
+  OTHER_CODE_SIGN_FLAGS='--timestamp' SYMROOT="$PWD/dist" build
+```
+
+Then notarize. The credentials profile is created once with
+`xcrun notarytool store-credentials` and an app-specific password:
+
+```sh
+cd dist/Release
+zip -j sdr-hdr.zip sdr-hdr
+xcrun notarytool submit sdr-hdr.zip --keychain-profile "notary" --wait
+spctl -a -vv -t install sdr-hdr   # should report "accepted" with source=Notarized Developer ID
+```
+
+Ship the zip. A bare executable cannot have the ticket stapled, so Gatekeeper confirms the
+notarization online the first time it runs.
 
 ## Regenerating the example images
 
 `examples/make-examples.sh` runs every example above and renders the previews with
-`examples/render.swift`. It expects `IMG_5330.png` and `IMG_5330.HEIC` in `~/Downloads` by
-default; set `SRC` to point elsewhere.
+`examples/render.swift`. It expects `IMG_5330.png`, `IMG_5330.HEIC`, and `IMG_5330-pq.png` in
+`~/Downloads` by default, and generates `IMG_5330-pq16.png` there with `examples/make-pq-png.swift`
+if it is missing. Set `SRC` to point elsewhere. The full-size outputs go to
+`~/Downloads/sdr-hdr-examples` (override with `HEIC_OUT`); only the previews live in the repo.
